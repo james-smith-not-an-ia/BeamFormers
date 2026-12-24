@@ -38,6 +38,8 @@ set(shader_sources ${PROJECT_SOURCE_DIR}/shaders)
 set(shader_output ${CMAKE_CURRENT_BINARY_DIR}/shaders)
 file(MAKE_DIRECTORY ${shader_output})
 set(shader_words "")
+# The header names its neighbours without their directory: a path of this checkout in it would keep the compiler cache
+# from serving another checkout.
 set(shader_header "#pragma once\n#include <cstdint>\nnamespace beamformers::engine::shaders {\n")
 function(beamformers_shader name source)
     add_custom_command(
@@ -46,7 +48,7 @@ function(beamformers_shader name source)
         DEPENDS ${shader_sources}/${source} ${shader_sources}/frame.glsl
         COMMENT "Compiling ${source} (${name})" VERBATIM)
     set(shader_words ${shader_words} ${shader_output}/${name}.inc PARENT_SCOPE)
-    set(shader_header "${shader_header}inline constexpr std::uint32_t ${name}[] = {\n#include \"${shader_output}/${name}.inc\"\n};\n" PARENT_SCOPE)
+    set(shader_header "${shader_header}inline constexpr std::uint32_t ${name}[] = {\n#include \"${name}.inc\"\n};\n" PARENT_SCOPE)
 endfunction()
 beamformers_shader(simulate simulate.comp)
 beamformers_shader(beamform beamform.comp)

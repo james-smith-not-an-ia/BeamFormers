@@ -62,6 +62,9 @@ endif()
 if(BEAMFORMERS_CPPMCACHE)
     message(STATUS "Compiler cache: ${BEAMFORMERS_CPPMCACHE}")
     set(CMAKE_CXX_COMPILER_LAUNCHER "${BEAMFORMERS_CPPMCACHE}")
+    # With GCC, the Ninja generator compiles the BMI of the std module without the launcher (CMake work item 28338):
+    # this property reaches it. cppmcache named twice in a row runs once.
+    set_property(GLOBAL PROPERTY RULE_LAUNCH_COMPILE "${BEAMFORMERS_CPPMCACHE}")
 else()
     message(STATUS "Compiler cache: cppmcache could not be found or downloaded, compiling without it")
 endif()
