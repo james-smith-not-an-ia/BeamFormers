@@ -1,0 +1,49 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BeamFormers</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header id="brand" class="glass" data-glass="0.4">
+  <svg class="mark" viewBox="0 0 32 32" aria-hidden="true">
+    <path d="M5 26h22" /><path d="M9 21a10 10 0 0 1 14 0" /><path d="M5.5 15.5a15 15 0 0 1 21 0" /><path d="M2.5 10a20 20 0 0 1 27 0" opacity=".55"/>
+  </svg>
+  <h1>BeamFormers</h1>
+  <span class="rule"></span>
+  <div id="modes" class="segmented" role="radiogroup" aria-label="Dimensions"></div>
+  <button id="play" class="round" aria-label="Play"></button>
+  <output id="clock"></output>
+</header>
+
+<nav id="tools" class="glass" data-glass="0.4" aria-label="Tools"></nav>
+
+<aside id="inspector" class="glass" data-glass="0.46" aria-label="Settings">
+  <section class="title"><h2 id="name"></h2><p id="summary"></p></section>
+  <div id="tabs" role="tablist"></div>
+  <div class="scroll"><div id="groups"></div></div>
+</aside>
+
+<section id="hud" class="glass" data-glass="0.4" aria-label="Engine">
+  <div id="algorithms" class="segmented" role="radiogroup" aria-label="Beamformer"></div>
+  <p id="about"></p>
+  <dl id="stages"></dl>
+  <div class="progress"><i id="progress"></i></div>
+  <dl id="facts"></dl>
+  <p id="device"></p>
+</section>
+
+<figure id="scope" aria-label="Channel data"><figcaption id="scopeLabel"></figcaption></figure>
+<div id="ruler" aria-hidden="true"><i></i><span></span></div>
+<output id="cursor"></output>
+
+<footer id="dock" class="glass" data-glass="0.4"><div id="gallery" role="tablist" aria-label="Scenes"></div></footer>
+
+<section id="help" class="glass" data-glass="0.7" hidden aria-label="Help"></section>
+<div id="toast" class="glass" data-glass="0.7" role="status" hidden></div>
+<script src="WebFront.js"></script>
+<script type="module" src="main.js"></script>
+</body>
+</html>

@@ -1,0 +1,238 @@
+#version 450
+// What is looked at: the image of a plane with its probe, its obstacles and the wavefront that crosses it, or a volume seen
+// through, and in a corner the channel data the image was formed from. Drawn as light; the composition encodes it for a screen.
+#extension GL_GOOGLE_include_directive : require
+#include "frame.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(std430, set = 0, binding = 1) readonly buffer Elements { Element elements[]; };
+layout(std430, set = 0, binding = 3) readonly buffer Channels { vec2 iq[]; };
+layout(std430, set = 0, binding = 4) readonly buffer Stats { uint peaks[4]; };
+layout(set = 0, binding = 6) uniform sampler3D draft;
+layout(set = 0, binding = 7) uniform sampler3D refined;
+layout(set = 0, binding = 8) uniform sampler2D palette;
+layout(set = 0, binding = 9, rgba16f) uniform writeonly image2D scene;
+
+const vec3 accent = vec3(0.16, 0.62, 1.0);
+const vec3 warm = vec3(1.0, 0.56, 0.16);
+
+float decibels(float amplitude) { return 20.0 * log(max(amplitude, 1.0e-30)) / log(10.0); }
+
+/// The image at a point of space, in decibels: refined where it is formed, the draft elsewhere.
+float imageAt(vec3 p) {
+    const Grid fine = frame.grids[1];
+    const vec3 at = (p - fine.origin.xyz) / fine.step.xyz;
+    if (at.z + 0.5 < frame.view.w) {
+        const vec3 size = vec3(textureSize(refined, 0));
+        return textureLod(refined, clamp(at + 0.5, vec3(0.5), vec3(fine.size.xyz) - 0.5) / size, 0.0).r;
+    }
+    const Grid coarse = frame.grids[0];
+    const vec3 size = vec3(textureSize(draft, 0));
+    return textureLod(draft, clamp((p - coarse.origin.xyz) / coarse.step.xyz + 0.5, vec3(0.5), vec3(coarse.size.xyz) - 0.5) / size, 0.0).r;
+}
+
+/// From nothing to the brightest echo: 0 at the bottom of the dynamic range, 1 at the peak. What is deep is given back what
+/// the medium took from it on the way there and back.
+float levelOf(float db, float peakDb, float depth) {
+    return clamp(1.0 + (db - peakDb + frame.view.z + frame.window.w * max(depth, 0.0)) / frame.view.y, 0.0, 1.0);
+}
+vec3 colourOf(float level) { return textureLod(palette, vec2(level * 255.0 / 256.0 + 0.5 / 256.0, 0.5), 0.0).rgb; }
+
+float hash(vec2 p) {
+    vec3 q = fract(vec3(p.xyx) * 0.1031);
+    q += dot(q, q.yzx + 33.33);
+    return fract((q.x + q.y) * q.z);
+}
+
+float boxDistance(vec2 from, vec2 halfSize) {
+    const vec2 q = abs(from) - halfSize;
+    return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0);
+}
+
+/// How near the elements a point of the plane of the probe is: 1 on an element, and whether it is the one that transmits.
+vec2 elementsAt(vec3 p, float mark) {
+    float nearest = 1.0e9;
+    int which = 0;
+    for (int i = 0; i < frame.counts.x; ++i) {
+        const vec3 off = p - elements[i].place.xyz;
+        const float d = dot(off, off);
+        if (d < nearest) nearest = d, which = i;
+    }
+    const float lit = 1.0 - smoothstep(0.7 * mark, mark, sqrt(nearest));
+    const bool transmits = POINT_SOURCE != 0 && distance(elements[which].place.xyz, frame.events[frame.show.x].xyz) < 1.0e-6;
+    return vec2(lit, transmits ? 1.0 : 0.0);
+}
+
+/// The channel data of one transmit: elements across, time down.
+vec3 channelsAt(vec2 uv) {
+    const int elementCount = frame.counts.x, samples = frame.counts.z;
+    const int element = min(int(uv.x * float(elementCount)), elementCount - 1);
+    const float rows = max(frame.scope.w * frame.plane.w, 1.0);
+    const int first = int(uv.y * float(samples)), span = clamp(int(float(samples) / rows), 1, 12);
+    const int base = (min(frame.show.x, frame.counts.y - 1) * elementCount + element) * samples;
+    float most = 0.0;
+    for (int n = first; n < min(first + span, samples); ++n) most = max(most, dot(iq[base + n], iq[base + n]));
+    const float level = clamp(1.0 + (decibels(sqrt(most)) - decibels(uintBitsToFloat(peaks[2]))) / 50.0, 0.0, 1.0);
+    return mix(vec3(0.004, 0.008, 0.016), mix(accent, vec3(1.0), level * level), level * level);
+}
+
+vec3 planeView(vec2 pixel, float peakDb) {
+    const float metres = frame.plane.z;
+    const vec3 p = vec3(frame.plane.x + pixel.x * metres, 0.0, frame.plane.y + pixel.y * metres);
+    const Grid fine = frame.grids[1];
+    const vec3 low = fine.origin.xyz - 0.5 * fine.step.xyz, high = low + vec3(fine.size.xyz) * fine.step.xyz;
+
+    // Around the image: a dark ground with a line every centimetre.
+    const vec2 lines = abs(fract(p.xz / 0.01 + 0.5) - 0.5) * 0.01 / metres;
+    vec3 colour = vec3(0.006, 0.009, 0.017) + 0.012 * (1.0 - smoothstep(0.0, 1.2, min(lines.x, lines.y)));
+    const bool inside = p.x >= low.x && p.x <= high.x && p.z >= low.z && p.z <= high.z;
+    if (inside) colour = colourOf(levelOf(imageAt(p), peakDb, p.z));
+    const float border = boxDistance(p.xz - 0.5 * (low.xz + high.xz), 0.5 * (high.xz - low.xz)) / metres;
+    colour += 0.05 * accent * (1.0 - smoothstep(0.0, 1.5, abs(border)));
+
+    // The wavefront of the transmit shown, where sound has got to at this moment.
+    if ((frame.show.y & 1) != 0) {
+        const float ahead = (sentPath(p, frame.events[frame.show.x]) - frame.medium.x * frame.lowest.y) / metres;
+        const bool lit = (frame.show.y & 4) != 0 ? length(p - frame.probe.xyz) < 0.5 * frame.transmit.y : inside;
+        if (lit) colour += accent * (0.4 * exp(-0.5 * ahead * ahead / 1.6) + 0.07 * exp(-0.5 * ahead * ahead / 120.0) * step(ahead, 0.0));
+    }
+
+    // The obstacles: a veil, and an edge.
+    for (int i = 0; i < frame.layout_.x; ++i) {
+        const vec4 centre = frame.obstacles[2 * i], halfSize = frame.obstacles[2 * i + 1];
+        const float d = (centre.w > 0.5 ? boxDistance(p.xz - centre.xz, halfSize.xz) : length(p.xz - centre.xz) - halfSize.x) / metres;
+        colour = mix(colour, warm * 0.1, 0.55 * halfSize.w * (1.0 - smoothstep(-0.5, 0.5, d)));
+        colour += warm * 0.85 * (1.0 - smoothstep(0.4, 1.6, abs(d)));
+    }
+
+    // The elements of the probe; the one that transmits is lit.
+    const float mark = max(0.42 * frame.probe.w, 1.6 * metres);
+    const bool near = (frame.show.y & 4) != 0 ? abs(length(p - frame.probe.xyz) - 0.5 * frame.transmit.y) < 2.0 * mark : p.z < 2.0 * mark && p.z > -0.5 * frame.transmit.y - 2.0 * mark;
+    if (near) {
+        const vec2 on = elementsAt(p, mark);
+        colour = mix(colour, mix(accent, vec3(1.0, 0.95, 0.8), on.y) * (0.9 + 1.6 * on.y), on.x);
+    }
+    return colour;
+}
+
+vec2 boxHit(vec3 origin, vec3 direction, vec3 low, vec3 high) {
+    const vec3 safe = mix(direction, vec3(1.0e-9), lessThan(abs(direction), vec3(1.0e-9)));
+    const vec3 first = (low - origin) / safe, second = (high - origin) / safe;
+    const vec3 near = min(first, second), far = max(first, second);
+    return vec2(max(max(near.x, near.y), near.z), min(min(far.x, far.y), far.z));
+}
+
+/// 1 on the edges of a box, for a point of its surface.
+float edgeOf(vec3 p, vec3 low, vec3 high, float width) {
+    const vec3 d = min(abs(p - low), abs(p - high));
+    const vec3 close = 1.0 - smoothstep(vec3(0.0), vec3(width), d);
+    return max(max(close.x * close.y, close.y * close.z), close.x * close.z);
+}
+
+vec3 volumeView(vec2 pixel, ivec2 id, float peakDb) {
+    const vec2 ndc = (pixel - frame.lowest.zw) / (0.5 * frame.window.y) * frame.eye.w;
+    const vec3 origin = frame.eye.xyz, direction = normalize(frame.forward.xyz + ndc.x * frame.right.xyz - ndc.y * frame.up.xyz);
+    const Grid fine = frame.grids[1];
+    const vec3 low = fine.origin.xyz - 0.5 * fine.step.xyz, high = low + vec3(fine.size.xyz) * fine.step.xyz;
+    vec3 cutLow = low;
+    cutLow.y += frame.size.w * (high.y - low.y);
+    const float pixelSize = length(frame.eye.xyz - 0.5 * (low + high)) * frame.eye.w / (0.5 * frame.window.y);
+
+    vec3 colour = vec3(0.006, 0.009, 0.017) + 0.02 * vec3(0.3, 0.5, 1.0) * max(0.0, 1.0 - length(ndc));
+    float farthest = 1.0e9;
+
+    // An obstacle stops the eye as it stops the sound: what is behind it is not drawn.
+    vec3 solid = vec3(0.0);
+    float solidAt = 1.0e9;
+    for (int i = 0; i < frame.layout_.x; ++i) {
+        const vec4 centre = frame.obstacles[2 * i], halfSize = frame.obstacles[2 * i + 1];
+        float t = -1.0;
+        vec3 normal = vec3(0.0);
+        if (centre.w > 0.5) {
+            const vec3 size = min(halfSize.xyz, 0.5 * (high - low) + vec3(0.002));
+            const vec2 hit = boxHit(origin, direction, centre.xyz - size, centre.xyz + size);
+            if (hit.x < hit.y && hit.x > 0.0) {
+                t = hit.x;
+                const vec3 q = (origin + direction * t - centre.xyz) / size;
+                normal = sign(q) * step(max(max(abs(q.x), abs(q.y)), abs(q.z)) - 1.0e-3, abs(q));
+            }
+        } else {
+            const vec3 off = origin - centre.xyz;
+            const float b = dot(off, direction), disc = b * b - dot(off, off) + halfSize.x * halfSize.x;
+            if (disc > 0.0 && -b - sqrt(disc) > 0.0) {
+                t = -b - sqrt(disc);
+                normal = normalize(off + direction * t);
+            }
+        }
+        if (t > 0.0 && t < solidAt) {
+            solidAt = t;
+            const float lit = 0.25 + 0.75 * max(dot(normalize(normal), normalize(vec3(-0.4, -0.5, -0.8))), 0.0);
+            solid = warm * (0.08 + 0.3 * lit) + vec3(0.25) * pow(1.0 - abs(dot(normalize(normal), direction)), 3.0);
+        }
+    }
+    farthest = solidAt;
+
+    const vec2 hit = boxHit(origin, direction, cutLow, high);
+    const float enter = max(hit.x, 0.0), leave = min(hit.y, farthest);
+    vec3 light = vec3(0.0);
+    float opacity = 0.0;
+    if (enter < leave) {
+        const int steps = frame.show.w;
+        const float stride = (hit.y - max(hit.x, 0.0)) / float(steps), voxel = min(fine.step.x, min(fine.step.y, fine.step.z));
+        float t = enter + stride * hash(vec2(id) + frame.size.z);
+        if (frame.show.z == 1) {
+            // The brightest echo along the ray.
+            float most = 0.0;
+            for (int i = 0; i < steps && t < leave; ++i, t += stride) {
+                const vec3 p = origin + direction * t;
+                most = max(most, levelOf(imageAt(p), peakDb, p.z));
+            }
+            light = colourOf(most);
+            opacity = smoothstep(0.0, 0.25, most);
+        } else {
+            // Each echo shines and hides what is behind it, the more the brighter it is.
+            for (int i = 0; i < steps && t < leave && opacity < 0.985; ++i, t += stride) {
+                const vec3 p = origin + direction * t;
+                const float level = levelOf(imageAt(p), peakDb, p.z);
+                if (level <= 0.0) continue;
+                const float hides = 1.0 - exp(-2.2 * level * level * level * stride / voxel);
+                light += (1.0 - opacity) * hides * colourOf(level) * 1.4;
+                opacity += (1.0 - opacity) * hides;
+            }
+        }
+    }
+    // What is behind: the obstacle, the far edges of the box; then the volume; then its near edges.
+    if (solidAt < 1.0e8) colour = solid;
+    if (hit.x < hit.y && hit.y > 0.0 && hit.y < solidAt) colour += 0.1 * accent * edgeOf(origin + direction * hit.y, low, high, 1.5 * pixelSize);
+    colour = colour * (1.0 - opacity) + light;
+    if (hit.x < hit.y && hit.x > 0.0 && hit.x < solidAt) colour += 0.28 * accent * edgeOf(origin + direction * hit.x, low, high, 1.5 * pixelSize);
+
+    // The probe, in its plane.
+    if (abs(direction.z) > 1.0e-6) {
+        const float t = -origin.z / direction.z;
+        const vec3 p = origin + direction * t;
+        if (t > 0.0 && t < solidAt && length(p.xy) < 0.5 * frame.transmit.y + frame.probe.w) {
+            const vec2 on = elementsAt(p, max(0.42 * frame.probe.w, 1.2 * pixelSize));
+            const float behind = t > enter && enter < leave ? 1.0 - opacity : 1.0;
+            colour = mix(colour, mix(accent, vec3(1.0, 0.95, 0.8), on.y) * (0.8 + 1.6 * on.y), on.x * behind);
+        }
+    }
+    return colour;
+}
+
+void main() {
+    const ivec2 id = ivec2(gl_GlobalInvocationID.xy);
+    if (id.x >= int(frame.size.x) || id.y >= int(frame.size.y)) return;
+    const vec2 pixel = (vec2(id) + 0.5) / frame.plane.w;  // of the window
+    const float peak = max(max(uintBitsToFloat(peaks[0]), uintBitsToFloat(peaks[1])), frame.lowest.x);
+    const float peakDb = decibels(peak);
+
+    vec3 colour = frame.view.x > 0.5 ? volumeView(pixel, id, peakDb) : planeView(pixel, peakDb);
+
+    if ((frame.show.y & 2) != 0 && frame.scope.z > 1.0) {
+        const vec2 uv = (pixel - frame.scope.xy) / frame.scope.zw;
+        if (uv.x >= 0.0 && uv.x < 1.0 && uv.y >= 0.0 && uv.y < 1.0) colour = channelsAt(uv);
+    }
+    imageStore(scene, id, vec4(colour, 1.0));
+}

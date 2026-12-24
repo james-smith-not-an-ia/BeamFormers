@@ -1,0 +1,79 @@
+#version 450
+// The echo simulator. Each scatterer answers a transmit once, towards each element: a copy of the pulse, delayed by the way
+// there and back, weakened by the spreading, the medium, the angle of the element and what stands in the way.
+//
+// An invocation fills a run of samples of one channel. It looks at every scatterer once, and adds the pulse of those whose
+// echo falls in its run; the others cost one distance. The samples are of the envelope (I and Q), not of the carrier.
+#extension GL_GOOGLE_include_directive : require
+#include "frame.glsl"
+
+const int RUN = 128;
+layout(local_size_x = 1, local_size_y = 32) in;  // x: run of samples; y: element
+
+layout(std430, set = 0, binding = 1) readonly buffer Elements { Element elements[]; };
+layout(std430, set = 0, binding = 2) readonly buffer Scatterers { Scatterer scatterers[]; };
+layout(std430, set = 0, binding = 3) buffer Channels { vec2 iq[]; };
+layout(std430, set = 0, binding = 4) buffer Stats { uint peaks[4]; };
+layout(push_constant) uniform Push { ivec4 work; } push;  // x: the transmit
+
+void main() {
+    const int run = int(gl_GlobalInvocationID.x), element = int(gl_GlobalInvocationID.y), event = push.work.x;
+    const int elementCount = frame.counts.x, samples = frame.counts.z;
+    if (element >= elementCount || run * RUN >= samples) return;
+
+    const float c = frame.medium.x, nepers = frame.medium.y;
+    const float frequency = frame.pulse.x, sigma = frame.pulse.y, rate = frame.pulse.z, reach = 3.5 * sigma;
+    const float runStart = frame.pulse.w + float(run * RUN) / rate, runEnd = runStart + float(RUN) / rate;
+    const float lobe = PI * frame.probe.w * frequency / c;  // pi w / lambda
+    const Element heard = elements[element];
+    const vec4 sent = frame.events[event];
+
+    vec2 sum[RUN];
+    for (int n = 0; n < RUN; ++n) sum[n] = vec2(0.0);
+
+    for (int s = 0; s < frame.counts.w; ++s) {
+        const vec3 p = scatterers[s].place.xyz;
+        const float there = sentPath(p, sent);
+        const vec3 toward = p - heard.place.xyz;
+        const float distance_ = length(toward);
+        const float tau = (there + distance_) / c + scatterers[s].more.x + heard.place.w;
+        if (tau + reach < runStart || tau - reach > runEnd) continue;
+
+        const float cosine = dot(toward, heard.normal.xyz) / distance_;
+        if (cosine <= 0.0) continue;
+        const float x = lobe * sqrt(max(0.0, 1.0 - cosine * cosine));
+        const float directivity = cosine * (x < 1.0e-4 ? 1.0 : sin(x) / x);
+        float amplitude = scatterers[s].place.w * directivity / max(distance_, 5.0e-4) * exp(-nepers * (max(there, 0.0) + distance_));
+        vec3 source = sent.xyz;
+        if (POINT_SOURCE != 0)
+            amplitude *= frame.transmit.x / max(length(p - sent.xyz), frame.transmit.x);
+        else
+            source = p - sent.xyz * max(there, 0.0);
+        if (frame.layout_.x > 0) amplitude *= clearance(source, p) * clearance(heard.place.xyz, p);
+        if (amplitude == 0.0) continue;
+
+        const float turn = -2.0 * PI * fract(frequency * tau);
+        const vec2 phased = amplitude * vec2(cos(turn), sin(turn));
+        const int first = max(int(ceil((tau - reach - runStart) * rate)), 0), last = min(int(floor((tau + reach - runStart) * rate)), RUN - 1);
+        for (int n = first; n <= last; ++n) {
+            const float late = (runStart + float(n) / rate - tau) / sigma;
+            sum[n] += phased * exp(-0.5 * late * late);
+        }
+    }
+
+    // The noise of the channel, and the samples.
+    const int base = (event * elementCount + element) * samples + run * RUN;
+    const float noise = frame.medium.z;
+    float peak = 0.0;
+    for (int n = 0; n < RUN && run * RUN + n < samples; ++n) {
+        vec2 value = sum[n];
+        if (noise > 0.0) {
+            const uint seed = scramble(uint(base + n) ^ (uint(frame.layout_.w) * 0x9e3779b9u));
+            const float u = (float(seed >> 8u) + 0.5) / 16777216.0, v = float(scramble(seed) >> 8u) / 16777216.0;
+            value += noise * sqrt(-log(u)) * vec2(cos(2.0 * PI * v), sin(2.0 * PI * v));
+        }
+        iq[base + n] = value;
+        peak = max(peak, dot(value, value));
+    }
+    atomicMax(peaks[2], floatBitsToUint(sqrt(peak)));
+}

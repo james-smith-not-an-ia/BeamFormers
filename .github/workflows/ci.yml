@@ -1,0 +1,82 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CMAKE_VERSION: "4.2.3"
+  CPPMCACHE_DIR: ${{ github.workspace }}/.cppmcache
+
+jobs:
+  core:
+    name: Core and tests
+    runs-on: ubuntu-latest
+    container: gcc:16.1.0
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: .cppmcache
+          key: cppmcache-core-${{ github.sha }}
+          restore-keys: cppmcache-core-
+      - name: Install the tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ninja-build
+          curl -fsSL "https://github.com/Kitware/CMake/releases/download/v${CMAKE_VERSION}/cmake-${CMAKE_VERSION}-linux-x86_64.tar.gz" | tar xz -C /opt
+          echo "/opt/cmake-${CMAKE_VERSION}-linux-x86_64/bin" >> "$GITHUB_PATH"
+      - run: cmake -S . -B build -G Ninja -DBEAMFORMERS_BUILD_APP=OFF
+      - run: cmake --build build
+      - run: ctest --test-dir build --output-on-failure
+
+  application:
+    name: Application, drawn by a software Vulkan
+    runs-on: ubuntu-latest
+    container:
+      image: gcc:16.1.0
+      options: --privileged  # the sandbox of WebKit, and /dev/udmabuf, which lets the software driver share its images
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: .cppmcache
+          key: cppmcache-application-${{ github.sha }}
+          restore-keys: cppmcache-application-
+      - name: Install the tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ninja-build git glslc libvulkan-dev pkg-config libwebkitgtk-6.0-dev \
+            mesa-vulkan-drivers libegl1 libgl1-mesa-dri fonts-dejavu-core dbus xvfb xauth weston
+          curl -fsSL "https://github.com/Kitware/CMake/releases/download/v${CMAKE_VERSION}/cmake-${CMAKE_VERSION}-linux-x86_64.tar.gz" | tar xz -C /opt
+          echo "/opt/cmake-${CMAKE_VERSION}-linux-x86_64/bin" >> "$GITHUB_PATH"
+      - run: cmake -S . -B build -G Ninja
+      - run: cmake --build build --target beamformers
+      - name: No browser was downloaded
+        run: test -z "$(find / -xdev -name 'libcef*' -print -quit)"
+      - name: Compare the shaders with the reference, scene by scene
+        run: build/bin/beamformers --verify
+      - name: Draw a plane, a volume and a volume in time
+        run: |
+          mkdir pictures
+          for scene in plane-waves ring matrix heart; do
+            build/bin/beamformers --no-ui --size 640x480 --open "$scene" --shot "pictures/$scene.png"
+          done
+      - name: Show the window under X11
+        run: |
+          timeout 300 xvfb-run -a -s "-screen 0 1280x800x24" dbus-run-session -- \
+            build/bin/beamformers --size 1200x760 --set wave=0 --shot pictures/window-x11.png
+      - name: Show the window under Wayland
+        run: |
+          export XDG_RUNTIME_DIR="$(mktemp -d)" WAYLAND_DISPLAY=beamformers
+          weston --backend=headless --width=1280 --height=800 --socket=beamformers --idle-time=0 > weston.log 2>&1 &
+          for i in $(seq 50); do [ -S "$XDG_RUNTIME_DIR/beamformers" ] && break; sleep 0.2; done
+          timeout 300 dbus-run-session -- build/bin/beamformers --size 1200x760 --open matrix --shot pictures/window-wayland.png
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pictures
+          path: pictures

@@ -1,0 +1,126 @@
+#version 450
+// The beamformers. For a point of the image and a transmit, each element is delayed by the time sound takes from the
+// wavefront to the point and back to it; the delayed samples are then combined as the algorithm says. The samples are
+// complex: a delay is an interpolation and a turn of the phase.
+//
+// The algorithm, the kind of wave and the window are constants of the pipeline: the loop below is compiled once for each
+// combination that is used, without a branch for the others.
+#extension GL_GOOGLE_include_directive : require
+#include "frame.glsl"
+
+layout(local_size_x = 8, local_size_y = 1, local_size_z = 8) in;
+
+layout(std430, set = 0, binding = 1) readonly buffer Elements { Element elements[]; };
+layout(std430, set = 0, binding = 3) readonly buffer Channels { vec2 iq[]; };
+layout(std430, set = 0, binding = 4) buffer Stats { uint peaks[4]; };
+layout(set = 0, binding = 5, rgba16f) uniform writeonly image3D target;
+layout(push_constant) uniform Push { ivec4 work; } push;  // x: 0 the draft, 1 the refined image; y, z: its slabs [first, end)
+
+float weightAt(float u) {
+    if (WINDOW == 1) return 0.5 + 0.5 * cos(PI * u);
+    if (WINDOW == 2) return 0.54 + 0.46 * cos(PI * u);
+    if (WINDOW == 3) return u < 0.5 ? 1.0 : 0.5 + 0.5 * cos(PI * (u - 0.5) / 0.5);
+    if (WINDOW == 4) return 0.42 + 0.5 * cos(PI * u) + 0.08 * cos(2.0 * PI * u);
+    return 1.0;
+}
+
+vec2 product(vec2 a, vec2 b) { return vec2(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x); }
+
+void main() {
+    const Grid grid = frame.grids[push.work.x];
+    const ivec3 voxel = ivec3(gl_GlobalInvocationID) + ivec3(0, 0, push.work.y);
+    if (voxel.x >= grid.size.x || voxel.y >= grid.size.y || voxel.z >= min(grid.size.z, push.work.z)) return;
+    const vec3 p = grid.origin.xyz + vec3(voxel) * grid.step.xyz;
+
+    const float c = frame.beam.x, twoF = frame.beam.y;
+    const float frequency = frame.pulse.x, rate = frame.pulse.z, start = frame.pulse.w;
+    const int elementCount = frame.counts.x, samples = frame.counts.z, used = frame.layout_.y;
+    const float lastSample = float(samples - 1);
+
+    vec2 sum = vec2(0.0), roots = vec2(0.0), squares = vec2(0.0), phases = vec2(0.0);
+    float weights = 0.0, rootWeights = 0.0, power = 0.0, coherence = 0.0;
+
+    for (int e = 0; e < used; ++e) {
+        const float there = sentPath(p, frame.events[e]);
+        const int base = e * elementCount * samples;
+        if (ALGORITHM == 4) {
+            // The short-lag coherence compares the elements of this transmit with one another: they are kept.
+            vec2 held[256];
+            bool valid[256];
+            for (int i = 0; i < elementCount; ++i) {
+                valid[i] = false;
+                const Element element = elements[i];
+                const vec3 toward = p - element.place.xyz;
+                const float distance_ = length(toward), depth = dot(toward, element.normal.xyz);
+                if (depth <= 0.0) continue;
+                if (sqrt(max(distance_ * distance_ - depth * depth, 0.0)) * twoF >= depth) continue;
+                const float tau = (there + distance_) / c, at = (tau - start) * rate;
+                if (at < 0.0 || at >= lastSample) continue;
+                const int n = int(at);
+                const float turn = 2.0 * PI * fract(frequency * tau);
+                held[i] = product(mix(iq[base + i * samples + n], iq[base + i * samples + n + 1], at - float(n)), vec2(cos(turn), sin(turn)));
+                valid[i] = true;
+                weights += 1.0;
+            }
+            const int columns = max(frame.layout_.z, 1), lags = clamp(int(frame.beam.w), 1, 32);
+            float total = 0.0;
+            for (int m = 1; m <= lags; ++m) {
+                float alike = 0.0, first = 0.0, second = 0.0;
+                for (int i = 0; i + m < elementCount; ++i) {
+                    const int j = i + m;
+                    if (!valid[i] || !valid[j] || i / columns != j / columns) continue;
+                    alike += dot(held[i], held[j]);
+                    first += dot(held[i], held[i]);
+                    second += dot(held[j], held[j]);
+                }
+                if (first * second > 0.0) total += alike / sqrt(first * second);
+            }
+            coherence += total / float(lags);
+            continue;
+        }
+        for (int i = 0; i < elementCount; ++i) {
+            const Element element = elements[i];
+            const vec3 toward = p - element.place.xyz;
+            const float distance_ = length(toward), depth = dot(toward, element.normal.xyz);
+            if (depth <= 0.0) continue;
+            // The element is used for what it sees near its axis: within the cone of the f-number.
+            const float u = sqrt(max(distance_ * distance_ - depth * depth, 0.0)) * twoF / depth;
+            if (u >= 1.0) continue;
+            const float tau = (there + distance_) / c, at = (tau - start) * rate;
+            if (at < 0.0 || at >= lastSample) continue;
+            const int n = int(at);
+            const float turn = 2.0 * PI * fract(frequency * tau);
+            const vec2 x = product(mix(iq[base + i * samples + n], iq[base + i * samples + n + 1], at - float(n)), vec2(cos(turn), sin(turn)));
+            const float w = weightAt(u);
+            sum += w * x;
+            weights += w;
+            if (ALGORITHM == 0) continue;
+            const float size = length(x);
+            power += w * size * size;
+            if (size > 0.0) {
+                const vec2 unit = x / size;
+                phases += w * unit;
+                const vec2 root = sqrt(w * size) * unit;
+                roots += root;
+                squares += product(root, root);
+            }
+            rootWeights += sqrt(w);
+        }
+    }
+
+    float amplitude = 0.0;
+    if (weights > 0.0) {
+        const float das = length(sum) / weights;
+        if (ALGORITHM == 0) amplitude = das;
+        if (ALGORITHM == 1) {
+            const float pairs = 0.5 * (rootWeights * rootWeights - weights);
+            amplitude = pairs > 0.0 ? length(0.5 * (product(roots, roots) - squares)) / pairs : 0.0;
+        }
+        if (ALGORITHM == 2) amplitude = power > 0.0 ? das * dot(sum, sum) / (weights * power) : 0.0;
+        if (ALGORITHM == 3) amplitude = das * pow(length(phases) / weights, frame.beam.z);
+        if (ALGORITHM == 4) amplitude = used > 0 ? max(coherence / float(used), 0.0) : 0.0;
+    }
+    // Kept in decibels: half floats hold them all, and what is between two points of the grid is interpolated in decibels.
+    imageStore(target, voxel, vec4(max(20.0 * log(max(amplitude, 1.0e-30)) / log(10.0), -200.0), amplitude > 0.0 ? 1.0 : 0.0, 0.0, 1.0));
+    atomicMax(peaks[push.work.x], floatBitsToUint(amplitude));
+}
